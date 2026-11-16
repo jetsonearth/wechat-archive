@@ -1,8 +1,9 @@
 """`wx install-skill` — put the wechat-archive skill where coding agents look for it.
 
-Default: every agent home that exists on this Mac (~/.claude, ~/.codex, ~/.agents).
-The skill is a copy of the SKILL.md shipped inside this package, so it always
-matches the installed `wx`.
+Default: Claude Code (~/.claude) and Codex (~/.codex), whichever exist. Codex
+also reads ~/.agents/skills, so installing there too would show the skill twice;
+use --agent agents only for other tools that read that folder. The files are
+copies of the ones shipped in this package, so they always match `wx`.
 """
 import argparse
 import json
@@ -19,7 +20,8 @@ def source():
 def targets(which, custom):
     if custom:
         return [Path(custom).expanduser()]
-    chosen = AGENTS if which == 'all' else {which: AGENTS[which]}
+    default = {k: v for k, v in AGENTS.items() if k != 'agents'}
+    chosen = default if which == 'all' else {which: AGENTS[which]}
     out = []
     for name, d in chosen.items():
         root = Path(d).expanduser()
@@ -36,15 +38,19 @@ def run(argv=None):
     ap.add_argument('--json', action='store_true')
     args = ap.parse_args(argv)
     text = source().read_text()
+    ui = Path(__file__).with_name('agents') / 'openai.yaml'
     done = []
     for t in targets(args.agent, args.dir):
         t.mkdir(parents=True, exist_ok=True)
         (t / 'SKILL.md').write_text(text)
+        if ui.exists():
+            (t / 'agents').mkdir(exist_ok=True)
+            (t / 'agents' / 'openai.yaml').write_text(ui.read_text())
         done.append(str(t / 'SKILL.md'))
     if args.json:
         print(json.dumps({'installed': done}))
     elif done:
         print('\n'.join('installed %s' % d for d in done))
     else:
-        print('No agent folders found (~/.claude, ~/.codex, ~/.agents). Use --dir <skills folder>.')
+        print('No agent folders found (~/.claude, ~/.codex). Use --dir <skills folder>.')
     return 0 if done else 1

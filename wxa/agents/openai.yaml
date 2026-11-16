@@ -1,0 +1,4 @@
+interface:
+  display_name: "微信档案"
+  short_description: "用本地 wx 命令检索和阅读你 Mac 上的微信聊天记录，也能在新电脑上完成设置"
+  default_prompt: "使用 $wechat-archive 查我的微信记录；第一次用就先帮我设置这个 skill。"

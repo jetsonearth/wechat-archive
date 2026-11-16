@@ -16,5 +16,5 @@ build-backend = "setuptools.build_meta"
 packages = ["wxa", "wxa.vendor"]
 
 [tool.setuptools.package-data]
-wxa = ["SKILL.md"]
+wxa = ["SKILL.md", "agents/openai.yaml"]
 "wxa.vendor" = ["*.md", "*.json"]
