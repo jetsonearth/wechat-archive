@@ -1,0 +1,14 @@
+#!/bin/sh
+# If ~/.config/wx-mcp/ngrok-domain holds a static ngrok domain (e.g. foo.ngrok-free.app),
+# use ngrok with that fixed URL. Otherwise fall back to a Cloudflare quick tunnel (URL changes on restart).
+set -eu
+log_dir="$HOME/Library/Logs/wx-mcp"
+umask 077
+mkdir -p "$log_dir"
+: > "$log_dir/tunnel-current.log"
+domain_file="$HOME/.config/wx-mcp/ngrok-domain"
+if [ -s "$domain_file" ]; then
+  domain=$(tr -d ' \n\r' < "$domain_file")
+  exec /opt/homebrew/bin/ngrok http 127.0.0.1:8765 --url "https://$domain" --host-header=rewrite --log=stdout >> "$log_dir/tunnel-current.log" 2>&1
+fi
+exec /opt/homebrew/bin/cloudflared --config /dev/null tunnel --no-autoupdate --http-host-header 127.0.0.1:8765 --url http://127.0.0.1:8765 >> "$log_dir/tunnel-current.log" 2>&1

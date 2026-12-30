@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+umask 077
+"$(dirname "$0")/../.venv/bin/python" - <<'PY'
+import os, secrets, tempfile
+from pathlib import Path
+folder = Path.home() / '.config/wx-mcp'
+folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+os.chmod(folder, 0o700)
+fd, name = tempfile.mkstemp(prefix='.token-', dir=folder)
+try:
+    with os.fdopen(fd, 'w') as f:
+        f.write(secrets.token_urlsafe(32) + '\n')
+    os.replace(name, folder / 'token')
+finally:
+    if os.path.exists(name):
+        os.unlink(name)
+PY
+printf '%s\n' 'Token rotated. Update the connector Authorization header.'

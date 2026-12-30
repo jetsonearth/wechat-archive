@@ -16,7 +16,7 @@ from . import paths
 from .decode import decode
 from .source import Account, md5
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 RECENT_WINDOW = 3 * 86400
 
 SCHEMA = """
@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS messages(
   extra TEXT, status TEXT, body TEXT,
   UNIQUE(db, tbl, local_id));
 CREATE INDEX IF NOT EXISTS m_chat_ts ON messages(chat_id, ts);
+CREATE INDEX IF NOT EXISTS m_chat_ts_seq ON messages(chat_id, ts, sort_seq);
 CREATE INDEX IF NOT EXISTS m_sender_ts ON messages(sender_id, ts);
 CREATE INDEX IF NOT EXISTS m_ts ON messages(ts);
 CREATE INDEX IF NOT EXISTS m_kind_ts ON messages(kind, ts);
@@ -56,9 +57,20 @@ CREATE TABLE IF NOT EXISTS sync_files(db TEXT PRIMARY KEY, sig TEXT);
 COLUMNS = ('db', 'tbl', 'local_id', 'server_id', 'chat_id', 'sender_id', 'from_self', 'ts', 'sort_seq',
            'type', 'subtype', 'kind', 'text', 'title', 'url', 'source', 'quote_sender', 'quote_text',
            'file_name', 'file_size', 'media', 'extra', 'status', 'body')
-UPSERT = ('INSERT INTO messages(%s) VALUES(%s) ON CONFLICT(db, tbl, local_id) DO UPDATE SET %s' % (
+UPSERT = (
+    'INSERT INTO messages(%s) VALUES(%s) ON CONFLICT(db, tbl, local_id) DO UPDATE SET %s '
+    'WHERE messages.chat_id IS NOT excluded.chat_id '
+    'OR messages.sender_id IS NOT excluded.sender_id '
+    'OR messages.ts IS NOT excluded.ts '
+    'OR messages.sort_seq IS NOT excluded.sort_seq '
+    'OR messages.kind IS NOT excluded.kind '
+    'OR messages.text IS NOT excluded.text '
+    'OR messages.body IS NOT excluded.body '
+    'OR messages.media IS NOT excluded.media '
+    'OR messages.status IS NOT excluded.status'
+) % (
     ','.join(COLUMNS), ','.join('?' * len(COLUMNS)),
-    ','.join('%s=excluded.%s' % (c, c) for c in COLUMNS[3:])))
+    ','.join('%s=excluded.%s' % (c, c) for c in COLUMNS[3:]))
 
 
 def index_path():
@@ -168,16 +180,28 @@ class Syncer:
         for (room,) in self.con.execute('SELECT DISTINCT room FROM members'):
             self.chat_by_md5[md5(room)] = room
 
-    def sync_sessions(self):
+    def sync_sessions(self, force=False):
+        rel = 'session/session.db'
+        sig = self._file_sig(rel)
+        if not force and self._stored_sig(rel) == sig:
+            return
+        sessions = self.acct.sessions()
         with self.con:
-            for s in self.acct.sessions():
+            for s in sessions:
+                if s['username']:
+                    self.chat_by_md5.setdefault(md5(s['username']), s['username'])
                 self.con.execute('UPDATE chats SET unread=? WHERE chat_id=?', (s['unread_count'], s['username']))
+            self._set_sig(rel, sig)
 
-    def sync_messages(self, force=False):
+    def sync_messages(self, force=False, repair_null_chats=False):
+        null_dbs = set()
+        if repair_null_chats:
+            null_dbs = {r[0] for r in self.con.execute('SELECT DISTINCT db FROM messages WHERE chat_id IS NULL')}
         for path in self.acct.message_dbs():
             rel = 'message/' + path.name
             sig = self._file_sig(rel)
-            if not force and self._stored_sig(rel) == sig:
+            need_repair = rel in null_dbs
+            if not force and not need_repair and self._stored_sig(rel) == sig:
                 continue
             try:
                 conn = self.acct.open(rel)
@@ -185,21 +209,29 @@ class Syncer:
                 self.missing_keys.append(rel)
                 continue
             with conn:
-                self._sync_db(rel, conn, force)
+                self._sync_db(rel, conn, force, repair_null_chats=need_repair)
             with self.con:
                 self._set_sig(rel, sig)
 
-    def _sync_db(self, rel, conn, force):
+    def _sync_db(self, rel, conn, force, repair_null_chats=False):
         is_biz = rel.endswith('biz_message_0.db') or 'biz_message' in rel
         senders = {r['rowid']: r['user_name']
                    for r in conn.execute('SELECT rowid, user_name FROM Name2Id')}
+        for user_name in senders.values():
+            if user_name:
+                self.chat_by_md5.setdefault(md5(user_name), user_name)
         from .source import MSG_TABLE
         tables = [t for t in conn.tables() if MSG_TABLE.match(t)]
+        null_tbls = set()
+        if repair_null_chats:
+            null_tbls = {r[0] for r in self.con.execute(
+                'SELECT DISTINCT tbl FROM messages WHERE db=? AND chat_id IS NULL', (rel,))}
         for tbl in tables:
             chat_id = self.chat_by_md5.get(tbl[4:])
+            redecode_tbl = bool(chat_id and tbl in null_tbls)
             row = self.con.execute('SELECT max_local_id FROM sync_tables WHERE db=? AND tbl=?', (rel, tbl)).fetchone()
-            seen_max = 0 if (force or not row) else row[0]
-            floor = seen_max - 0  # new rows strictly greater than seen_max
+            seen_max = 0 if (force or redecode_tbl or not row) else row[0]
+            floor = seen_max  # new rows strictly greater than seen_max
             where = 'local_id > %d' % floor
             if seen_max and not force:
                 # also re-read a recent window to pick up revokes/edits to already-indexed rows
@@ -218,7 +250,7 @@ class Syncer:
                     batch = []
             if batch:
                 self._flush(batch)
-            if new_max != seen_max or force:
+            if new_max != seen_max or force or redecode_tbl:
                 with self.con:
                     self.con.execute('INSERT INTO sync_tables VALUES(?,?,?) ON CONFLICT(db,tbl) '
                                      'DO UPDATE SET max_local_id=excluded.max_local_id', (rel, tbl, new_max))
@@ -255,16 +287,37 @@ class Syncer:
         with self.con:
             self.con.execute(
                 'INSERT INTO chats(chat_id, is_group, msg_count, first_ts, last_ts, biz) '
-                'SELECT chat_id, MAX(chat_id LIKE "%@chatroom"), COUNT(*), MIN(ts), MAX(ts), ? '
-                'FROM messages WHERE db=? AND chat_id IS NOT NULL GROUP BY chat_id '
-                'ON CONFLICT(chat_id) DO UPDATE SET msg_count=excluded.msg_count, '
-                'first_ts=MIN(chats.first_ts, excluded.first_ts), last_ts=MAX(chats.last_ts, excluded.last_ts)',
-                (1 if 'biz' in rel else 0, rel))
+                'SELECT chat_id, MAX(chat_id LIKE "%@chatroom"), COUNT(*), MIN(ts), MAX(ts), '
+                'MAX(db LIKE "%biz%") '
+                'FROM messages WHERE chat_id IN ('
+                '  SELECT DISTINCT chat_id FROM messages WHERE db=? AND chat_id IS NOT NULL'
+                ') GROUP BY chat_id '
+                'ON CONFLICT(chat_id) DO UPDATE SET '
+                'is_group=excluded.is_group, msg_count=excluded.msg_count, '
+                'first_ts=excluded.first_ts, last_ts=excluded.last_ts, biz=excluded.biz',
+                (rel,))
+
+    def _recount_all(self):
+        with self.con:
+            self.con.execute(
+                'INSERT INTO chats(chat_id, is_group, msg_count, first_ts, last_ts, biz) '
+                'SELECT chat_id, MAX(chat_id LIKE "%@chatroom"), COUNT(*), MIN(ts), MAX(ts), '
+                'MAX(db LIKE "%biz%") '
+                'FROM messages WHERE chat_id IS NOT NULL GROUP BY chat_id '
+                'ON CONFLICT(chat_id) DO UPDATE SET '
+                'is_group=excluded.is_group, msg_count=excluded.msg_count, '
+                'first_ts=excluded.first_ts, last_ts=excluded.last_ts, biz=excluded.biz')
 
     def run(self, force=False):
+        ver = int(meta(self.con, 'schema_version', '1') or '1')
+        needs_upgrade = ver < SCHEMA_VERSION
         self.sync_contacts(force)
-        self.sync_messages(force)
-        self.sync_sessions()
+        self.sync_messages(force, repair_null_chats=needs_upgrade)
+        if needs_upgrade or force:
+            self._recount_all()
+        self.sync_sessions(force=force or needs_upgrade)
+        if needs_upgrade:
+            set_meta(self.con, 'schema_version', SCHEMA_VERSION)
         set_meta(self.con, 'last_sync', int(time.time()))
         set_meta(self.con, 'self_id', self.acct.self_id)
         self.con.commit()

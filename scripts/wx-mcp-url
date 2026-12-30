@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+domain_file="$HOME/.config/wx-mcp/ngrok-domain"
+if [ -s "$domain_file" ]; then
+  printf 'https://%s/mcp\n' "$(tr -d ' \n\r' < "$domain_file")"; exit 0
+fi
+log="$HOME/Library/Logs/wx-mcp/tunnel-current.log"
+[ -r "$log" ] || { echo 'Tunnel log is not available.' >&2; exit 1; }
+url=$(sed -nE 's@.*(https://[a-zA-Z0-9-]+\.trycloudflare\.com).*@\1@p' "$log" | tail -n 1)
+[ -n "$url" ] || { echo 'No URL found for the current tunnel process.' >&2; exit 1; }
+printf '%s/mcp\n' "$url"

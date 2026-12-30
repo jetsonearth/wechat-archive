@@ -14,6 +14,11 @@ def display_map(con):
     return {r['username']: r for r in con.execute(DISPLAY)}
 
 
+def member_display_map(con):
+    return {(r['room'], r['username']): r['display']
+            for r in con.execute("SELECT room, username, display FROM members WHERE display IS NOT NULL AND display != ''")}
+
+
 def name_of(con, username, cache=None):
     if username is None:
         return None
@@ -23,30 +28,73 @@ def name_of(con, username, cache=None):
     return row['name'] if row else username
 
 
-def resolve_people(con, query):
+def sender_name(con, username, chat_id=None, cache=None, members=None):
+    if username is None:
+        return None
+    row = cache.get(username) if cache is not None else con.execute(DISPLAY + ' WHERE username=?', (username,)).fetchone()
+    if row and row['remark']:
+        return row['remark']
+    if chat_id and members and (chat_id, username) in members:
+        return members[(chat_id, username)]
+    return row['name'] if row else username
+
+
+def resolve_people(con, query, include_meta=False):
     """Return list of {username, name, kind, why} matching a person query."""
     q = query.strip()
-    like = '%' + q.lower() + '%'
+    ql = q.lower()
+    like = '%' + ql + '%'
     rows = con.execute(
         DISPLAY + ' WHERE lower(remark) LIKE ? OR lower(nick) LIKE ? OR lower(alias) LIKE ? '
         'OR lower(remark_pinyin) LIKE ? OR lower(pinyin) LIKE ? '
         'OR lower(remark_initials) LIKE ? OR lower(initials) LIKE ? OR username=?',
         (like, like, like, like, like, like, like, q)).fetchall()
-    out = []
+    by_user = {}
     for r in rows:
         why = []
-        ql = q.lower()
         if r['remark'] and ql in r['remark'].lower():
             why.append('remark')
         if r['nick'] and ql in r['nick'].lower():
             why.append('nickname')
         if r['alias'] and ql in r['alias'].lower():
             why.append('alias')
-        out.append({'username': r['username'], 'name': r['name'], 'kind': r['kind'],
-                    'why': why or ['pinyin']})
-    # exact remark/nick first, then friends before strangers/groups
+        exact = (r['username'] == q or
+                 any((r[f] or '').lower() == ql for f in ('remark', 'nick', 'alias', 'name')))
+        by_user[r['username']] = {
+            'username': r['username'], 'name': r['name'], 'kind': r['kind'],
+            'why': why or ['pinyin'], '_exact': exact,
+        }
+    mem_rows = con.execute(
+        "SELECT DISTINCT m.username, m.display, c.kind, "
+        "COALESCE(NULLIF(c.remark,''), NULLIF(c.nick,''), NULLIF(c.alias,''), m.display, m.username) AS name "
+        "FROM members m LEFT JOIN contacts c ON c.username = m.username "
+        "WHERE m.display IS NOT NULL AND m.display != '' AND lower(m.display) LIKE ?",
+        (like,)).fetchall()
+    for m in mem_rows:
+        u, disp = m['username'], m['display']
+        is_exact_disp = disp.lower() == ql
+        if u in by_user:
+            if 'group_nickname' not in by_user[u]['why']:
+                by_user[u]['why'].append('group_nickname')
+            if is_exact_disp:
+                by_user[u]['_exact'] = True
+        else:
+            by_user[u] = {
+                'username': u,
+                'name': m['name'],
+                'kind': m['kind'] or 'stranger',
+                'why': ['group_nickname'],
+                '_exact': is_exact_disp,
+            }
+    out = list(by_user.values())
+    # exact match first, then remark/nick substring, then friends before strangers/groups
     order = {'friend': 0, 'wecom': 1, 'group': 2, 'official': 3, 'stranger': 4, 'system': 5}
-    out.sort(key=lambda m: (0 if q.lower() in (m['name'] or '').lower() else 1, order.get(m['kind'], 9)))
+    out.sort(key=lambda m: (0 if m['_exact'] else 1,
+                            0 if ql in (m['name'] or '').lower() else 1,
+                            order.get(m['kind'], 9)))
+    if not include_meta:
+        for m in out:
+            m.pop('_exact', None)
     return out
 
 

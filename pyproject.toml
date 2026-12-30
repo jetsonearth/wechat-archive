@@ -5,15 +5,19 @@ description = "Read your own WeChat history locally — a fast, incremental inde
 requires-python = ">=3.9"
 dependencies = []
 
+[project.optional-dependencies]
+mcp = ["mcp>=1.28.0,<2; python_version >= '3.10'", "uvicorn>=0.30; python_version >= '3.10'"]
+
 [project.scripts]
 wx = "wxa.cli:main"
+wx-mcp = "wx_mcp.server:main"
 
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["wxa", "wxa.vendor"]
+packages = ["wxa", "wxa.vendor", "wx_mcp"]
 
 [tool.setuptools.package-data]
 wxa = ["SKILL.md", "agents/openai.yaml"]

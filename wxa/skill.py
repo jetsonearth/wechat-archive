@@ -1,16 +1,22 @@
-"""`wx install-skill` — put the wechat-archive skill where coding agents look for it.
+"""`wx install-skill` - put the wechat-archive skill where coding agents look for it.
 
-Default: Claude Code (~/.claude) and Codex (~/.codex), whichever exist. Codex
-also reads ~/.agents/skills, so installing there too would show the skill twice;
-use --agent agents only for other tools that read that folder. The files are
-copies of the ones shipped in this package, so they always match `wx`.
+Default: Claude Code (~/.claude), Codex (~/.codex), and Antigravity
+(~/.gemini/config), whichever exist. Codex also reads ~/.agents/skills, so
+installing there too would show the skill twice; use --agent agents only for
+other tools that read that folder. The files are copies of the ones shipped in
+this package, so they always match `wx`.
 """
 import argparse
 import json
 from pathlib import Path
 
 NAME = 'wechat-archive'
-AGENTS = {'claude': '~/.claude/skills', 'codex': '~/.codex/skills', 'agents': '~/.agents/skills'}
+AGENTS = {
+    'claude': '~/.claude/skills',
+    'codex': '~/.codex/skills',
+    'antigravity': '~/.gemini/config/skills',
+    'agents': '~/.agents/skills',
+}
 
 
 def source():
@@ -52,5 +58,5 @@ def run(argv=None):
     elif done:
         print('\n'.join('installed %s' % d for d in done))
     else:
-        print('No agent folders found (~/.claude, ~/.codex). Use --dir <skills folder>.')
+        print('No agent folders found (~/.claude, ~/.codex, ~/.gemini/config). Use --dir <skills folder>.')
     return 0 if done else 1

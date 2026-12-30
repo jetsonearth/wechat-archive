@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+umask 077
+mkdir -p "$HOME/.config/wx-mcp" "$HOME/Library/Logs/wx-mcp" "$HOME/Library/LaunchAgents" "$HOME/.local/bin"
+chmod 700 "$HOME/.config/wx-mcp" "$HOME/Library/Logs/wx-mcp"
+"$repo/.venv/bin/python" - "$repo" <<'PY'
+import os, plistlib, secrets, sys
+from pathlib import Path
+repo = Path(sys.argv[1]); home = Path.home()
+token = home / '.config/wx-mcp/token'
+try:
+    fd = os.open(token, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+except FileExistsError:
+    os.chmod(token, 0o600, follow_symlinks=False)
+else:
+    with os.fdopen(fd, 'w') as f:
+        f.write(secrets.token_urlsafe(32) + '\n')
+logs = home / 'Library/Logs/wx-mcp'
+env = {'HOME': str(home), 'PATH': f'{home}/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'}
+for label, argv, log in [
+    ('com.jetson.wx-mcp', [str(repo / '.venv/bin/python'), '-m', 'wx_mcp.server'], 'server'),
+    ('com.jetson.wx-mcp-tunnel', [str(repo / 'scripts/wx-mcp-tunnel')], 'tunnel-launch'),
+]:
+    data = {'Label': label, 'ProgramArguments': argv, 'WorkingDirectory': str(repo),
+            'EnvironmentVariables': env, 'RunAtLoad': True, 'KeepAlive': True,
+            'ThrottleInterval': 10, 'StandardOutPath': str(logs / (log + '.out.log')),
+            'StandardErrorPath': str(logs / (log + '.err.log'))}
+    with (home / 'Library/LaunchAgents' / (label + '.plist')).open('wb') as f:
+        plistlib.dump(data, f)
+PY
+ln -sf "$repo/scripts/wx-mcp-url" "$HOME/.local/bin/wx-mcp-url"
+domain="gui/$(id -u)"
+for label in com.jetson.wx-mcp com.jetson.wx-mcp-tunnel; do
+    launchctl bootout "$domain/$label" 2>/dev/null || true
+    launchctl bootstrap "$domain" "$HOME/Library/LaunchAgents/$label.plist"
+done

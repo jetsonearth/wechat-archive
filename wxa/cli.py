@@ -8,6 +8,7 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 
 from . import index, names, paths, query
 from .source import Account
@@ -29,10 +30,7 @@ def ensure_synced(con, force=False, quiet=False):
     except RuntimeError as e:
         eprint(str(e))
         return None
-    ks = paths.home() / 'keys.json'
-    covered, missing = account.keys.coverage(account.root)
-    need = [m for m in missing if m.startswith('message/')]
-    if not covered:
+    if not account.keys.keys:
         eprint('No database keys yet. Run: wx doctor')
         return account
     t0 = time.time()
@@ -66,6 +64,22 @@ def media_path(m, account):
     return str(p) if p else None
 
 
+def media_fields(m, account, decode_dir):
+    path = media_path(m, account)
+    if not path:
+        return {}
+    fields = {'path': path}
+    if decode_dir is not None and m['kind'] == 'image' and path.lower().endswith('.dat'):
+        from . import image
+        try:
+            fields['decoded_path'] = image.decoded_path(Path(path), decode_dir, account.self_id)
+        except Exception as exc:
+            # One bad attachment must not interrupt an otherwise valid query.
+            reason = str(exc) if isinstance(exc, image.ImageError) else 'export failed'
+            eprint(f'wx: {reason}, keeping original image path')
+    return fields
+
+
 CLIP = 400
 
 
@@ -73,7 +87,7 @@ def clip(s):
     return s if len(s) <= CLIP else s[:CLIP] + '…[+%d chars, --full for all]' % (len(s) - CLIP)
 
 
-def lean(m, show_media, account):
+def lean(m, show_media, account, decode_dir=None):
     """The fields an agent actually reads; empty ones and internal ids dropped."""
     out = {'time': m['time'], 'chat': m['chat']}
     if m['sender'] and m['sender'] != m['chat']:
@@ -86,9 +100,7 @@ def lean(m, show_media, account):
         if m.get(k):
             out[k] = clip(m[k]) if k == 'quote_text' else m[k]
     if show_media:
-        p = media_path(m, account)
-        if p:
-            out['path'] = p
+        out.update(media_fields(m, account, decode_dir))
     return out
 
 
@@ -96,28 +108,49 @@ def paging_hint(result):
     msgs = result.get('messages') or []
     if not msgs or result.get('matched', 0) <= result.get('returned', 0):
         return None
-    oldest = min(m['time'] for m in msgs)
+    oldest = min(msgs, key=lambda m: (m['ts'], m.get('sort_seq') or 0, m.get('id') or 0))
+    cursor = '%s@%d,%d' % (query.fmt_time_full(oldest['ts']), oldest.get('sort_seq') or 0, oldest.get('id') or 0)
     return ('showing %d of %d; older: add --until "%s", or narrow with --since/--person/--kind'
-            % (result['returned'], result['matched'], oldest))
+            % (result['returned'], result['matched'], cursor))
 
 
-def dump_json(result, full=False, show_media=False, account=None):
-    """Compact JSON: header fields on one line, then one message per line."""
-    msgs = result.get('messages')
-    if full or msgs is None:
-        print(json.dumps(result, ensure_ascii=False, indent=None if not full else 1))
-        return
-    head = {k: v for k, v in result.items() if k != 'messages'}
+def _chat_ids(msgs):
     ids = {}
     for m in msgs:
         if m.get('chat') and m.get('chat_id'):
             ids.setdefault(m['chat'], m['chat_id'])
+    return ids
+
+
+def dump_json(result, full=False, show_media=False, account=None, decode_dir=None):
+    """Compact JSON: header fields on one line, then one message per line."""
+    msgs = result.get('messages')
+    if msgs is None:
+        print(json.dumps(result, ensure_ascii=False, indent=None if not full else 1))
+        return
+    ids = _chat_ids(msgs)
+    hint = paging_hint(result)
+    if full:
+        out = {k: v for k, v in result.items() if k != 'messages'}
+        if ids:
+            out['chat_ids'] = ids
+        if hint:
+            out['more'] = hint
+        full_msgs = []
+        for m in msgs:
+            row = dict(m)
+            if show_media:
+                row.update(media_fields(m, account, decode_dir))
+            full_msgs.append(row)
+        out['messages'] = full_msgs
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+        return
+    head = {k: v for k, v in result.items() if k != 'messages'}
     if ids:
         head['chat_ids'] = ids
-    hint = paging_hint(result)
     if hint:
         head['more'] = hint
-    body = ',\n'.join(json.dumps(lean(m, show_media, account), ensure_ascii=False, separators=(',', ':'))
+    body = ',\n'.join(json.dumps(lean(m, show_media, account, decode_dir), ensure_ascii=False, separators=(',', ':'))
                       for m in msgs)
     text = json.dumps(head, ensure_ascii=False, separators=(',', ':'))
     print(text[:-1] + (',' if head else '') + '"messages":[\n' + body + '\n]}')
@@ -127,9 +160,9 @@ def dump_rows(rows):
     print('[\n' + ',\n'.join(json.dumps(r, ensure_ascii=False, separators=(',', ':')) for r in rows) + '\n]')
 
 
-def render(result, as_json, show_media=False, account=None, full=False):
+def render(result, as_json, show_media=False, account=None, full=False, decode_dir=None):
     if as_json:
-        dump_json(result, full, show_media, account)
+        dump_json(result, full, show_media, account, decode_dir)
         return
     if 'error' in result:
         eprint('No match for "%s".' % result.get('query', ''))
@@ -154,7 +187,8 @@ def render(result, as_json, show_media=False, account=None, full=False):
                                        m['quote_text'], body)
         print('  ' + body.replace('\n', '\n  '))
         if show_media:
-            p = media_path(m, account)
+            fields = media_fields(m, account, decode_dir)
+            p = fields.get('decoded_path') or fields.get('path')
             if p:
                 print('  📎 %s' % p)
         print()
@@ -162,33 +196,71 @@ def render(result, as_json, show_media=False, account=None, full=False):
         eprint(paging_hint(result) or '%d matched.' % result['matched'])
 
 
+def _parse_kinds(raw):
+    return [k.strip() for k in raw.split(',') if k.strip()] if raw else None
+
+
+def render_messages(result, args, account):
+    directory = None
+    if args.decode_dir is not None:
+        directory = args.decode_dir.expanduser()
+    elif args.decode:
+        directory = paths.home() / 'decoded'
+    render(result, args.json, args.media or directory is not None, account, args.full, directory)
+
+
+def cmd_img(args):
+    from . import image
+    output = Path(args.output).expanduser() if args.output else Path.cwd()
+    as_dir = (len(args.paths) > 1 or not args.output or args.output.endswith('/')
+              or not output.suffix or output.is_dir())
+    records = []
+    failed = False
+    reserved = {str(p.expanduser().resolve()).casefold() for p in args.paths} if len(args.paths) > 1 else None
+    for number, src in enumerate(args.paths, 1):
+        try:
+            info = image.decode_file(src, output, raw=args.raw, as_dir=as_dir, reserved=reserved)
+        except (OSError, ValueError, RuntimeError) as exc:
+            reason = str(exc) if isinstance(exc, image.ImageError) else 'cannot read or write image'
+            eprint(f'wx img: input {number}: {reason}')
+            failed = True
+            continue
+        records.append(info)
+        if not args.json:
+            print(info['output'])
+    if args.json:
+        dump_rows(records)
+    return int(failed)
+
+
 def cmd_search(con, args, account):
-    kinds = args.kind.split(',') if args.kind else None
     res = query.search(con, args.keyword, person=args.person, chat_id=args.chat,
-                       since=args.since, until=args.until, limit=args.limit, kinds=kinds)
-    render(res, args.json, args.media, account, args.full)
+                       since=args.since, until=args.until, limit=args.limit, kinds=_parse_kinds(args.kind))
+    render_messages(res, args, account)
 
 
 def cmd_with(con, args, account):
     res = query.with_person(con, args.person, since=args.since, until=args.until,
-                            limit=args.limit, include_groups=args.groups)
-    render(res, args.json, args.media, account, args.full)
+                            limit=args.limit, include_groups=args.groups, kinds=_parse_kinds(args.kind))
+    render_messages(res, args, account)
 
 
 def cmd_said(con, args, account):
-    res = query.said_by(con, args.person, since=args.since, until=args.until, limit=args.limit)
-    render(res, args.json, args.media, account, args.full)
+    res = query.said_by(con, args.person, since=args.since, until=args.until,
+                        limit=args.limit, kinds=_parse_kinds(args.kind))
+    render_messages(res, args, account)
 
 
 def cmd_inbox(con, args, account):
-    kinds = args.kind.split(',') if args.kind else None
-    res = query.inbox(con, since=args.since, until=args.until, limit=args.limit, kinds=kinds)
-    render(res, args.json, args.media, account, args.full)
+    res = query.inbox(con, since=args.since, until=args.until,
+                      limit=args.limit, kinds=_parse_kinds(args.kind))
+    render_messages(res, args, account)
 
 
 def cmd_read(con, args, account):
-    res = query.read_chat(con, args.chat, since=args.since, until=args.until, limit=args.limit)
-    render(res, args.json, args.media, account, args.full)
+    res = query.read_chat(con, args.chat, since=args.since, until=args.until,
+                          limit=args.limit, kinds=_parse_kinds(args.kind))
+    render_messages(res, args, account)
 
 
 def cmd_who(con, args, account):
@@ -240,11 +312,19 @@ def build_parser():
 
     def add_time(sp):
         sp.add_argument('--since', help='start (YYYY-MM-DD, or 7d / 2w / 1m)')
-        sp.add_argument('--until', help='end (exclusive)')
+        sp.add_argument('--until', help='end (YYYY-MM-DD inclusive; timestamp or cursor exclusive)')
         sp.add_argument("--limit", type=int, default=50, help="max messages (default 50)")
         sp.add_argument('--media', action='store_true', help='print local media paths')
+        sp.add_argument('--decode', action='store_true', help='export local images (implies --media)')
+        sp.add_argument('--decode-dir', type=Path, metavar='DIR',
+                        help='export images here (implies --decode, default ~/.wechat-archive/decoded)')
         sp.add_argument('--kind', help='filter kinds, comma separated (text,image,link,file,...)')
         sp.add_argument('--full', action='store_true', help='with --json: every field, including internal ids')
+
+    s = sub.add_parser('img', help='export local images without opening the message index')
+    s.add_argument('paths', metavar='path', nargs='+', type=Path)
+    s.add_argument('-o', '--output', help='output directory or single output filename')
+    s.add_argument('--raw', action='store_true', help='keep WXGF without conversion')
 
     s = sub.add_parser('search', help='full-text search across all chats')
     s.add_argument('keyword')
@@ -302,6 +382,8 @@ def main(argv=None):
         from . import skill
         return skill.run(argv[1:])
     args = build_parser().parse_args(argv)
+    if args.command == 'img':
+        return cmd_img(args)
     con = index.connect()
     account = None
     if not args.no_sync:
@@ -320,4 +402,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

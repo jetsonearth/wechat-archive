@@ -31,14 +31,20 @@ wx inbox                       # what the user sent to themselves (links, notes,
 wx who <name>                  # resolve a contact (remark, nickname, pinyin)
 wx chats [--kind group|friend] [--query <text>]
 wx read <chat_id>              # one chat by exact id
+wx read <chat_id> --kind image --media --decode
+wx img <path> [path ...] [-o DIR] [--raw] [--json]
 wx status | wx doctor
 ```
 
-Filters for message commands: `--since` / `--until` (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM`, or `7d` `2w` `3m`; Asia/Shanghai time), `--person`, `--chat <chat_id>`, `--kind text,link,file,image,video,voice,...`, `--limit` (default 50), `--media` (local file paths).
+`wx img` skips the index. It writes to the current directory by default. For a single input, `-o` also accepts a filename with an extension. JSON output is always an array of exports. Use `--raw` to keep WXGF.
+
+On message commands, `--decode` implies `--media`. It keeps `path` and adds `decoded_path` on success. Newer exports in `~/.wechat-archive/decoded/` are reused. Override the directory with `--decode-dir DIR`. If export fails, use the original path and report the limitation.
+
+Filters for message commands: `--since` / `--until` (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM[:SS]`, exact `more` cursor, or `7d` `2w` `3m`; Asia/Shanghai time; `YYYY-MM-DD` `--until` is inclusive, timestamps and cursors are exclusive), `--person` (for `search`: matches 1:1 thread and their group messages), `--chat <chat_id>`, `--kind text,link,file,image,video,voice,...`, `--limit` (default 50), `--media` (local file paths), `--no-sync` (skip redundant sync on immediate follow-up queries).
 
 ## Reading output cheaply
 
-Always pass `--json --quiet`. Each result is one line with `time`, `chat`, and `sender` when it differs from the chat. Other fields appear only when they are set: `kind` (omitted for plain text), `text`, `quote_text`, `url`, `file_name`. Text longer than 400 characters is clipped, and `--full` returns everything. The header has `matched`, `returned`, `chat_ids` (a map from chat name to id, for `--chat` or `wx read`), and `more` when results were cut off. `more` tells you the exact `--until` value for the next older page.
+Always pass `--json --quiet`. Each result is one line with `time`, `chat`, and `sender` when it differs from the chat. Other fields appear only when they are set: `kind` (omitted for plain text), `text`, `quote_text`, `url`, `file_name`. Text longer than 400 characters is clipped, and `--full` returns everything (including `path` when `--media` is set, plus `chat_ids` and `more`). The header has `matched`, `returned`, `chat_ids` (a map from chat name to id, for `--chat` or `wx read`), and `more` when results were cut off. `more` gives an exact `--until` cursor for the next older page without dropping same-minute messages.
 
 Start narrow and widen: add `--since` or `--person`, and filter by kind, before raising `--limit`. A typical narrow query costs about 1–3k tokens; a broad 50-result search costs about 5–10k. Don't present one page as the whole picture. When `matched > returned`, say so, or fetch the next page.
 
@@ -51,4 +57,6 @@ Start narrow and widen: add `--since` or `--person`, and filter by kind, before 
 
 ## Limits
 
-wx sees only what is on this Mac. It has no Moments, no voice transcripts, no deleted messages, and only the media originals that were downloaded. When an answer depends on coverage, state the range you searched.
+wx sees only what is on this Mac. It has no Moments, voice transcripts or deleted messages. When an answer depends on coverage, state the range you searched.
+
+Only downloaded images and thumbnails are available. wx prefers HD (`_h.dat`), then standard (`.dat`), then thumbnail (`_t.dat`). V2 `.dat` keys are derived automatically (offline, read-only) from WeChat's local `kvcomm` cache and cached in `~/.wechat-archive/image_keys.json` (mode 0600); V1 fixed-key and legacy single-byte XOR `.dat` files are also decoded automatically. WXGF (HEVC still) images are transcoded to JPEG via `ffmpeg` when available (pass `--raw` to keep `.wxgf`). Downloaded videos and files are already stored as unencrypted MP4s and original files.

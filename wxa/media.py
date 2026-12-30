@@ -7,8 +7,8 @@ TZ = timezone(timedelta(hours=8))
 def locate(account_base, chat_id, media_hash, ts, kind, file_name=None):
     """Best-effort path to a media file; returns an existing path or None.
 
-    Images live under msg/attach/<md5(chat)>/<YYYY-MM>/Img/<hash>.dat (plus _t.dat
-    thumbnail). Videos live under msg/video/<YYYY-MM>/<hash>.mp4. Files keep their
+    Images live under msg/attach/<md5(chat)>/<YYYY-MM>/Img/<hash>.dat (plus _h.dat
+    HD and _t.dat thumbnail). Videos live under msg/video/<YYYY-MM>/<hash>.mp4. Files keep their
     original name under msg/file/<YYYY-MM>/.
     """
     from .source import md5
@@ -23,9 +23,9 @@ def locate(account_base, chat_id, media_hash, ts, kind, file_name=None):
     for mon in dict.fromkeys(months):
         if kind == 'image' and media_hash:
             d = base / 'attach' / md5(chat_id) / mon / 'Img'
-            for name in (media_hash + '.dat', media_hash + '_t.dat'):
+            for name in (media_hash + '_h.dat', media_hash + '.dat', media_hash + '_t.dat'):
                 p = d / name
-                if p.exists():
+                if p.is_file():
                     return p
         elif kind == 'video' and media_hash:
             for name in (media_hash + '.mp4', media_hash + '_thumb.jpg'):
